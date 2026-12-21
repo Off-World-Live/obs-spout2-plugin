@@ -93,6 +93,29 @@ Alternatively, run the installer and choose `<your OBS folder>\plugins\win-spout
 - **Where do the Spout Output settings live?** `Tools → Spout Output Settings`. The AutoStart and sender-name values are stored
   in your OBS user config (`%APPDATA%\obs-studio\user.ini`, section `[win_spout]`) and survive reinstalling OBS or the plugin.
 
+## Alpha, glow and composite modes
+
+The **Composite mode** of a Spout2 Capture source decides how its alpha is used:
+
+- **Premultiplied Alpha** (the default for new sources): for senders that send premultiplied colour, which is
+  what Unreal Engine sends. It is the only mode that keeps glow, bloom and
+  lens flares, because those are colour where alpha is 0. It blends in linear light on every canvas.
+- **Opaque**: ignores alpha. It was the default in earlier versions, and sources saved by them that were left at
+  that default stay Opaque when their scene collection is loaded.
+- **Default**: for senders that send straight (unpremultiplied) alpha. Glow at alpha 0 is lost.
+- **Converted Premultiplied Alpha (legacy)**: converts premultiplied colour to straight alpha first. Glow at
+  alpha 0 is lost.
+
+16-bit and 32-bit float textures are read as linear colour on every canvas; 8-bit and 10-bit textures as
+sRGB-encoded colour.
+
+Recommended settings for keyed output with glow (for example from the Off World Live Unreal toolkit):
+
+- Composite mode **Premultiplied Alpha**.
+- **No filters on the source.** OBS filters discard colour where alpha is 0, so any filter (even a neutral Color
+  Correction) removes the glow.
+- From Unreal, an 8-bit render target with **Fix Gamma** on, or a 16-bit float render target (sent linear).
+
 ## Contributing / Building
 
 - Clone this repo recursively
