@@ -58,6 +58,7 @@ struct spout_source {
 	// Graphics-thread state
 	bool dx_initialised;
 	gs_texture_t *texture; // our copy of the sender texture, same DXGI format family
+	gs_texrender_t *linear_texrender;
 	gs_texrender_t *convert_texrender;
 	int width;
 	int height;
@@ -131,12 +132,14 @@ static void win_spout_source_log_once(spout_source *context, int status, int lev
 
 static void win_spout_source_release_texture(spout_source *context)
 {
-	if (context->texture || context->convert_texrender) {
+	if (context->texture || context->linear_texrender || context->convert_texrender) {
 		obs_enter_graphics();
 		gs_texture_destroy(context->texture);
+		gs_texrender_destroy(context->linear_texrender);
 		gs_texrender_destroy(context->convert_texrender);
 		obs_leave_graphics();
 		context->texture = NULL;
+		context->linear_texrender = NULL;
 		context->convert_texrender = NULL;
 	}
 	context->width = context->height = PLACEHOLDER_SIZE;
@@ -408,23 +411,55 @@ static bool win_spout_has_srgb_view(enum gs_color_format format)
 	return format == GS_BGRA || format == GS_RGBA || format == GS_BGRX;
 }
 
-/*
- * Float senders hold linear colour; every other format holds sRGB-encoded colour. Keep float
- * precision when OBS renders this source into a texture of its own (crop, scale filter, filters),
- * unless the canvas itself is 8-bit.
+/**
+ * On 10-bit and HDR canvases OBS blends in linear space, but the received texture
+ * holds sRGB values, so decode it into a 16F texture first. premultiplied_alpha.effect
+ * has no DrawSrgbDecompress technique, which is why this isn't done in the draw call
+ * itself.
  */
-static enum gs_color_space win_spout_source_get_color_space(void *data, size_t count,
-							    const enum gs_color_space *preferred_spaces)
+static gs_texture_t *win_spout_source_linearize(spout_source *context)
 {
-	struct spout_source *context = (spout_source *)data;
+	const enum gs_color_space space = gs_get_color_space();
+	if (space == GS_CS_SRGB)
+		return context->texture; // sRGB canvas, no decode needed
 
-	if (context->texture && win_spout_is_float(gs_texture_get_color_format(context->texture))) {
-		for (size_t i = 0; i < count; ++i) {
-			if (preferred_spaces[i] != GS_CS_SRGB)
-				return GS_CS_SRGB_16F;
-		}
+	const enum gs_color_format format = gs_texture_get_color_format(context->texture);
+	if (format == GS_RGBA16F || format == GS_RGBA32F)
+		return context->texture; // float senders are already linear
+
+	const char *tech_name = "DrawSrgbDecompress";
+	float multiplier = 1.0f;
+	if (space == GS_CS_709_SCRGB) {
+		tech_name = "DrawSrgbDecompressMultiply";
+		multiplier = obs_get_video_sdr_white_level() / 80.0f;
 	}
-	return GS_CS_SRGB;
+
+	if (!context->linear_texrender)
+		context->linear_texrender = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	if (!context->linear_texrender)
+		return context->texture;
+
+	const uint32_t cx = gs_texture_get_width(context->texture);
+	const uint32_t cy = gs_texture_get_height(context->texture);
+
+	gs_texrender_reset(context->linear_texrender);
+	if (!gs_texrender_begin(context->linear_texrender, cx, cy))
+		return context->texture;
+
+	gs_effect_t *const conv = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	const bool previous_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(false);
+	gs_enable_blending(false);
+	gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
+	gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image"), context->texture);
+	gs_effect_set_float(gs_effect_get_param_by_name(conv, "multiplier"), multiplier);
+	while (gs_effect_loop(conv, tech_name))
+		gs_draw_sprite(context->texture, 0, 0, 0);
+	gs_enable_blending(true);
+	gs_enable_framebuffer_srgb(previous_srgb);
+	gs_texrender_end(context->linear_texrender);
+
+	return gs_texrender_get_texture(context->linear_texrender);
 }
 
 // Draws our texture into a texture of the given format with one of default.effect's techniques.
@@ -503,21 +538,26 @@ static void win_spout_source_render(void *data, gs_effect_t *effect)
 	}
 
 	/*
-	 * Linear: the sampler decodes sRGB-encoded colour, floats are read as they are, and the
-	 * target encodes on write, so blending happens in linear light. Premultiplied colour needs
-	 * that on every canvas, or glow at alpha 0 comes out too strong; high-bit canvases always
-	 * blend in linear. The other modes keep OBS's gamma blending on the 8-bit canvas, which
-	 * needs encoded colour.
+	 * On high-bit canvases every format is drawn as in 1.15.0. On the 8-bit canvas (and in a
+	 * cropped item, which OBS draws into an 8-bit target too):
+	 * - Premultiplied Alpha blends in linear light: the sampler decodes sRGB-encoded colour,
+	 *   floats are read as they are, and the target encodes on write. Without that, glow at
+	 *   alpha 0 comes out too bright.
+	 * - The other modes keep OBS's gamma blending, so float textures, which hold linear colour,
+	 *   are encoded first. 8-bit textures are drawn as in 1.15.0.
 	 */
 	const enum gs_color_format format = gs_texture_get_color_format(context->texture);
-	const bool linear = context->composite_mode == COMPOSITE_MODE_PREMULTIPLIED ||
-			    gs_get_color_space() != GS_CS_SRGB;
-
 	gs_texture_t *texture = context->texture;
-	if (linear && !win_spout_is_float(format) && !win_spout_has_srgb_view(format))
-		texture = win_spout_source_convert(context, GS_RGBA16F, "DrawSrgbDecompress", false);
-	else if (!linear && win_spout_is_float(format))
+	bool linear = false;
+	if (gs_get_color_space() != GS_CS_SRGB) {
+		texture = win_spout_source_linearize(context);
+	} else if (context->composite_mode == COMPOSITE_MODE_PREMULTIPLIED) {
+		linear = true;
+		if (!win_spout_is_float(format) && !win_spout_has_srgb_view(format))
+			texture = win_spout_source_convert(context, GS_RGBA16F, "DrawSrgbDecompress", false);
+	} else if (win_spout_is_float(format)) {
 		texture = win_spout_source_convert(context, GS_RGBA, "Draw", true);
+	}
 
 	if (texture) {
 		const bool previous = gs_set_linear_srgb(linear);
@@ -619,7 +659,6 @@ struct obs_source_info create_spout_source_info()
 
 	spout_source_info.video_render = win_spout_source_render;
 	spout_source_info.video_tick = win_spout_source_tick;
-	spout_source_info.video_get_color_space = win_spout_source_get_color_space;
 	spout_source_info.get_properties = win_spout_properties;
 
 	return spout_source_info;
