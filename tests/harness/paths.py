@@ -72,6 +72,7 @@ WS_PASSWORD = os.environ.get("OBS_TEST_WS_PASSWORD", "obs-spout-test")
 SCENE_COLLECTION = "spout-test"
 SAVED_FILTER_COLLECTION = "spout-filter-saved"  # a colour source with a saved Spout Filter (#36)
 SAVED_FILTER_SENDER = "OBSTEST_Saved"
+SAVED_CAPTURE_COLLECTION = "spout-capture-saved"  # Spout2 Capture sources saved before and after the default changed
 SCENE_NAME = "Test"
 DEFAULT_PROFILE = "bgra"
 DEFAULT_VARIANT = "default"

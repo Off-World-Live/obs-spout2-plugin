@@ -21,6 +21,10 @@
 #define USE_FIRST_AVAILABLE_SENDER "usefirstavailablesender"
 #define SPOUT_TICK_SPEED_LIMIT "tickspeedlimit"
 #define SPOUT_COMPOSITE_MODE "compositemode"
+#define SPOUT_SETTINGS_VERSION "settingsversion"
+
+// Settings saved without a version come from releases whose default composite mode was Opaque.
+#define SETTINGS_VERSION_PREMULTIPLIED_DEFAULT 2
 
 #define COMPOSITE_MODE_OPAQUE 1
 #define COMPOSITE_MODE_ALPHA 2
@@ -55,6 +59,7 @@ struct spout_source {
 	bool dx_initialised;
 	gs_texture_t *texture; // our copy of the sender texture, same DXGI format family
 	gs_texrender_t *linear_texrender;
+	gs_texrender_t *convert_texrender;
 	int width;
 	int height;
 	ULONGLONG lastCheckTick;
@@ -127,13 +132,15 @@ static void win_spout_source_log_once(spout_source *context, int status, int lev
 
 static void win_spout_source_release_texture(spout_source *context)
 {
-	if (context->texture || context->linear_texrender) {
+	if (context->texture || context->linear_texrender || context->convert_texrender) {
 		obs_enter_graphics();
 		gs_texture_destroy(context->texture);
 		gs_texrender_destroy(context->linear_texrender);
+		gs_texrender_destroy(context->convert_texrender);
 		obs_leave_graphics();
 		context->texture = NULL;
 		context->linear_texrender = NULL;
+		context->convert_texrender = NULL;
 	}
 	context->width = context->height = PLACEHOLDER_SIZE;
 }
@@ -348,9 +355,31 @@ static void win_spout_source_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, SPOUT_SENDER_LIST, USE_FIRST_AVAILABLE_SENDER);
 	obs_data_set_default_int(settings, SPOUT_TICK_SPEED_LIMIT, 100);
-	// Without a default the combo box showed nothing selected while rendering opaque
-	// (the switch's fallback); make that explicit so the UI matches the behaviour.
-	obs_data_set_default_int(settings, SPOUT_COMPOSITE_MODE, COMPOSITE_MODE_OPAQUE);
+	// Render engines such as Unreal send premultiplied colour, and their glow and bloom are colour at
+	// alpha 0, which only a premultiplied composite keeps.
+	obs_data_set_default_int(settings, SPOUT_COMPOSITE_MODE, COMPOSITE_MODE_PREMULTIPLIED);
+}
+
+static void win_spout_source_save(void *data, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(data);
+	obs_data_set_int(settings, SPOUT_SETTINGS_VERSION, SETTINGS_VERSION_PREMULTIPLIED_DEFAULT);
+}
+
+// Only called for sources loaded from a scene collection, after create().
+static void win_spout_source_load(void *data, obs_data_t *settings)
+{
+	struct spout_source *context = (spout_source *)data;
+
+	if (obs_data_get_int(settings, SPOUT_SETTINGS_VERSION) >= SETTINGS_VERSION_PREMULTIPLIED_DEFAULT)
+		return;
+
+	// Saved while Opaque was the default: pin it, so an existing scene keeps the look it was set up with.
+	if (!obs_data_has_user_value(settings, SPOUT_COMPOSITE_MODE)) {
+		obs_data_set_int(settings, SPOUT_COMPOSITE_MODE, COMPOSITE_MODE_OPAQUE);
+		context->composite_mode = COMPOSITE_MODE_OPAQUE;
+	}
+	obs_data_set_int(settings, SPOUT_SETTINGS_VERSION, SETTINGS_VERSION_PREMULTIPLIED_DEFAULT);
 }
 
 static void win_spout_source_show(void *data)
@@ -369,6 +398,17 @@ static uint32_t win_spout_source_getheight(void *data)
 {
 	struct spout_source *context = (spout_source *)data;
 	return context->height;
+}
+
+static bool win_spout_is_float(enum gs_color_format format)
+{
+	return format == GS_RGBA16F || format == GS_RGBA32F;
+}
+
+// 8-bit textures are decoded by the sampler through an sRGB view; 10-bit and 16-bit ones have none.
+static bool win_spout_has_srgb_view(enum gs_color_format format)
+{
+	return format == GS_BGRA || format == GS_RGBA || format == GS_BGRX;
 }
 
 /**
@@ -422,6 +462,42 @@ static gs_texture_t *win_spout_source_linearize(spout_source *context)
 	return gs_texrender_get_texture(context->linear_texrender);
 }
 
+// Draws our texture into a texture of the given format with one of default.effect's techniques.
+static gs_texture_t *win_spout_source_convert(spout_source *context, enum gs_color_format format, const char *tech_name,
+					      bool srgb_write)
+{
+	if (context->convert_texrender && gs_texrender_get_format(context->convert_texrender) != format) {
+		gs_texrender_destroy(context->convert_texrender);
+		context->convert_texrender = NULL;
+	}
+	if (!context->convert_texrender)
+		context->convert_texrender = gs_texrender_create(format, GS_ZS_NONE);
+	if (!context->convert_texrender)
+		return NULL;
+
+	const uint32_t cx = gs_texture_get_width(context->texture);
+	const uint32_t cy = gs_texture_get_height(context->texture);
+
+	gs_texrender_reset(context->convert_texrender);
+	if (!gs_texrender_begin(context->convert_texrender, cx, cy))
+		return NULL;
+
+	gs_effect_t *const conv = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	const bool previous_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(srgb_write);
+	gs_blend_state_push();
+	gs_enable_blending(false);
+	gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
+	gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image"), context->texture);
+	while (gs_effect_loop(conv, tech_name))
+		gs_draw_sprite(context->texture, 0, 0, 0);
+	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(previous_srgb);
+	gs_texrender_end(context->convert_texrender);
+
+	return gs_texrender_get_texture(context->convert_texrender);
+}
+
 static void win_spout_source_render(void *data, gs_effect_t *effect)
 {
 	struct spout_source *context = (spout_source *)data;
@@ -461,10 +537,34 @@ static void win_spout_source_render(void *data, gs_effect_t *effect)
 		break;
 	}
 
-	gs_texture_t *const texture = win_spout_source_linearize(context);
+	/*
+	 * On high-bit canvases every format is drawn as in 1.15.0. On the 8-bit canvas (and in a
+	 * cropped item, which OBS draws into an 8-bit target too):
+	 * - Premultiplied Alpha blends in linear light: the sampler decodes sRGB-encoded colour,
+	 *   floats are read as they are, and the target encodes on write. Without that, glow at
+	 *   alpha 0 comes out too bright.
+	 * - The other modes keep OBS's gamma blending, so float textures, which hold linear colour,
+	 *   are encoded first. 8-bit textures are drawn as in 1.15.0.
+	 */
+	const enum gs_color_format format = gs_texture_get_color_format(context->texture);
+	gs_texture_t *texture = context->texture;
+	bool linear = false;
+	if (gs_get_color_space() != GS_CS_SRGB) {
+		texture = win_spout_source_linearize(context);
+	} else if (context->composite_mode == COMPOSITE_MODE_PREMULTIPLIED) {
+		linear = true;
+		if (!win_spout_is_float(format) && !win_spout_has_srgb_view(format))
+			texture = win_spout_source_convert(context, GS_RGBA16F, "DrawSrgbDecompress", false);
+	} else if (win_spout_is_float(format)) {
+		texture = win_spout_source_convert(context, GS_RGBA, "Draw", true);
+	}
 
-	while (gs_effect_loop(effect, "Draw")) {
-		obs_source_draw(texture, 0, 0, 0, 0, false);
+	if (texture) {
+		const bool previous = gs_set_linear_srgb(linear);
+		while (gs_effect_loop(effect, "Draw")) {
+			obs_source_draw(texture, 0, 0, 0, 0, false);
+		}
+		gs_set_linear_srgb(previous);
 	}
 
 	if (context->composite_mode == COMPOSITE_MODE_PREMULTIPLIED) {
@@ -551,6 +651,8 @@ struct obs_source_info create_spout_source_info()
 	spout_source_info.destroy = win_spout_source_destroy;
 	spout_source_info.update = win_spout_source_update;
 	spout_source_info.get_defaults = win_spout_source_defaults;
+	spout_source_info.save = win_spout_source_save;
+	spout_source_info.load = win_spout_source_load;
 	spout_source_info.show = win_spout_source_show;
 	spout_source_info.get_width = win_spout_source_getwidth;
 	spout_source_info.get_height = win_spout_source_getheight;
